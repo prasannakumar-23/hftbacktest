@@ -4,6 +4,12 @@ HftBacktest
 
 |codeql| |python| |pypi| |downloads| |rustc| |crates| |license| |docs| |roadmap| |github|
 
+.. note::
+
+   This is a fork that adds an exchange model in which your own orders use up liquidity. See
+   `IMPACT.md <IMPACT.md>`_ for the changes and the results. The rest of this page is the original
+   documentation.
+
 High-Frequency Trading Backtesting Tool
 =======================================
 
