@@ -152,13 +152,11 @@ where
                     // q_ahead is negative since is_filled is true and its value represents the
                     // executable quantity of this order after execution in the queue ahead of this
                     // order.
-                    let exec_qty = if filled_qty > order.leaves_qty {
+                    let exec_qty = filled_qty.min(order.leaves_qty);
+                    self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty)?;
+                    if order.status == Status::Filled {
                         self.filled_orders.push(order.order_id);
-                        order.leaves_qty
-                    } else {
-                        filled_qty
-                    };
-                    return self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty);
+                    }
                 }
             }
         }
@@ -192,13 +190,11 @@ where
                     // q_ahead is negative since is_filled is true and its value represents the
                     // executable quantity of this order after execution in the queue ahead of this
                     // order.
-                    let exec_qty = if filled_qty > order.leaves_qty {
+                    let exec_qty = filled_qty.min(order.leaves_qty);
+                    self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty)?;
+                    if order.status == Status::Filled {
                         self.filled_orders.push(order.order_id);
-                        order.leaves_qty
-                    } else {
-                        filled_qty
-                    };
-                    return self.fill::<true>(order, timestamp, true, order.price_tick, exec_qty);
+                    }
                 }
             }
         }
@@ -238,7 +234,10 @@ where
 
         self.state.apply_fill(order);
 
-        if MAKE_RESPONSE {
+        // The response to the request itself carries only the last execution. When a taker order
+        // sweeps several levels, each earlier execution needs its own response, or the local never
+        // learns about it.
+        if MAKE_RESPONSE || order.status == Status::PartiallyFilled {
             self.order_e2l.respond(order.clone());
         }
         Ok(())

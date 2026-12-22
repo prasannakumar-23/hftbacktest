@@ -99,7 +99,12 @@ where
             }
 
             // Processes receiving order response.
-            if order.status == Status::Filled {
+            // Every execution is reported in its own response, so partial fills must be applied as
+            // well; otherwise the local position drifts from the exchange's.
+            // A response without an execution can still report a partially filled order.
+            if (order.status == Status::Filled || order.status == Status::PartiallyFilled)
+                && order.exec_qty > 0.0
+            {
                 self.state.apply_fill(&order);
             }
             // Applies the received order response to the local orders.
