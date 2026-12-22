@@ -183,3 +183,48 @@ pub trait L1MarketDepth {
         timestamp: i64,
     ) -> (i64, i64, i64, f64, f64, i64);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        BTreeMarketDepth,
+        HashMapMarketDepth,
+        INVALID_MAX,
+        INVALID_MIN,
+        L2MarketDepth,
+        MarketDepth,
+        ROIVectorMarketDepth,
+    };
+    use crate::types::Side;
+
+    fn best_after_clear<MD: MarketDepth + L2MarketDepth>(mut depth: MD, upto: f64) -> (i64, i64) {
+        for px in [95.0, 97.0, 98.0, 99.0] {
+            depth.update_bid_depth(px, 1.0, 0);
+        }
+        for px in [101.0, 102.0, 103.0, 105.0] {
+            depth.update_ask_depth(px, 1.0, 0);
+        }
+        depth.clear_depth(Side::Buy, upto);
+        depth.clear_depth(Side::Sell, 200.0 - upto);
+        for t in upto as i64..100 {
+            assert_eq!(depth.bid_qty_at_tick(t), 0.0);
+            assert_eq!(depth.ask_qty_at_tick(200 - t), 0.0);
+        }
+        (depth.best_bid_tick(), depth.best_ask_tick())
+    }
+
+    #[test]
+    fn best_price_after_partial_clear() {
+        for (upto, best_bid) in [(100.0, 99), (99.0, 98), (98.0, 97), (97.0, 95), (96.0, 95)] {
+            let expected = (best_bid, 200 - best_bid);
+            let hashmap = HashMapMarketDepth::new(1.0, 1.0);
+            assert_eq!(best_after_clear(hashmap, upto), expected);
+            let btree = BTreeMarketDepth::new(1.0, 1.0);
+            assert_eq!(best_after_clear(btree, upto), expected);
+            let roivector = ROIVectorMarketDepth::new(1.0, 1.0, 90.0, 110.0);
+            assert_eq!(best_after_clear(roivector, upto), expected);
+        }
+        let hashmap = HashMapMarketDepth::new(1.0, 1.0);
+        assert_eq!(best_after_clear(hashmap, 95.0), (INVALID_MIN, INVALID_MAX));
+    }
+}

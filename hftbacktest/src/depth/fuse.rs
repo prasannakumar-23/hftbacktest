@@ -1,7 +1,6 @@
 use std::collections::{HashMap, hash_map::Entry};
 
 //use tracing::debug;
-
 use crate::{
     backtest::data::Data,
     depth::{ApplySnapshot, INVALID_MAX, INVALID_MIN, MarketDepth},
@@ -314,7 +313,7 @@ impl FusedHashMapMarketDepth {
                     }
                 }
             }
-            self.best_bid_tick = depth_below(&self.bid_depth, clear_upto - 1, self.low_bid_tick);
+            self.best_bid_tick = depth_below(&self.bid_depth, clear_upto, self.low_bid_tick);
             if self.best_bid_tick == INVALID_MIN {
                 self.low_bid_tick = INVALID_MAX;
             }
@@ -327,7 +326,7 @@ impl FusedHashMapMarketDepth {
                     }
                 }
             }
-            self.best_ask_tick = depth_above(&self.ask_depth, clear_upto + 1, self.high_ask_tick);
+            self.best_ask_tick = depth_above(&self.ask_depth, clear_upto, self.high_ask_tick);
             if self.best_ask_tick == INVALID_MAX {
                 self.high_ask_tick = INVALID_MIN;
             }

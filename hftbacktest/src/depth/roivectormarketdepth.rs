@@ -289,13 +289,7 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                     } else {
                         self.low_bid_tick
                     };
-                    let clear_upto = if clear_upto - 1 < self.roi_lb {
-                        self.roi_lb
-                    } else if clear_upto - 1 > self.roi_ub {
-                        self.roi_ub
-                    } else {
-                        clear_upto - 1
-                    };
+                    let clear_upto = clear_upto.clamp(self.roi_lb, self.roi_ub);
                     self.best_bid_tick = depth_below(
                         &self.bid_depth,
                         clear_upto,
@@ -316,7 +310,7 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                     let clear_upto = (clear_upto_price / self.tick_size).round() as i64;
                     if self.best_ask_tick != INVALID_MAX {
                         let from = self.best_ask_tick - self.roi_lb;
-                        let to = (clear_upto + 1 - self.roi_ub).min(self.ask_depth.len() as i64);
+                        let to = (clear_upto + 1 - self.roi_lb).min(self.ask_depth.len() as i64);
                         for t in from..to {
                             unsafe {
                                 *self.ask_depth.get_unchecked_mut(t as usize) = 0.0;
@@ -328,13 +322,7 @@ impl L2MarketDepth for ROIVectorMarketDepth {
                     } else {
                         self.high_ask_tick
                     };
-                    let clear_upto = if clear_upto + 1 < self.roi_lb {
-                        self.roi_lb
-                    } else if clear_upto + 1 > self.roi_ub {
-                        self.roi_ub
-                    } else {
-                        clear_upto + 1
-                    };
+                    let clear_upto = clear_upto.clamp(self.roi_lb, self.roi_ub);
                     self.best_ask_tick = depth_above(
                         &self.ask_depth,
                         clear_upto,
