@@ -23,6 +23,7 @@ use crate::{
         EXCH_DEPTH_CLEAR_EVENT,
         EXCH_SELL_TRADE_EVENT,
         Event,
+        LOCAL_BID_DEPTH_EVENT,
         OrdType::{self, Limit, Market},
         Order,
         OrderId,
@@ -51,7 +52,19 @@ struct Resp {
     leaves: f64,
 }
 
-/// Drives an exchange without latency. Both the tick size and the lot size are 1.
+const TICK_SIZE: f64 = 0.1;
+const LOT_SIZE: f64 = 0.01;
+
+fn lots(qty: f64) -> f64 {
+    let lots = qty / LOT_SIZE;
+    assert!(
+        (lots - lots.round()).abs() < 1e-6,
+        "{qty} is not in whole lots"
+    );
+    lots.round()
+}
+
+/// Drives an exchange without latency. Prices are in ticks and quantities are in lots.
 struct Sim<E> {
     exch: E,
     bus: LocalToExch<ConstantLatency>,
@@ -69,7 +82,7 @@ fn impact_sim(recovery_half_life: Option<i64>) -> Sim<Impact> {
     let (e2l, l2e) = order_bus(ConstantLatency::new(0, 0));
     Sim {
         exch: ImpactExchange::new(
-            HashMapMarketDepth::new(1.0, 1.0),
+            HashMapMarketDepth::new(TICK_SIZE, LOT_SIZE),
             state(),
             RiskAdverseQueueModel::new(),
             e2l,
@@ -95,7 +108,7 @@ fn partial_sim() -> Sim<Partial> {
     let (e2l, l2e) = order_bus(ConstantLatency::new(0, 0));
     Sim {
         exch: PartialFillExchange::new(
-            HashMapMarketDepth::new(1.0, 1.0),
+            HashMapMarketDepth::new(TICK_SIZE, LOT_SIZE),
             state(),
             RiskAdverseQueueModel::new(),
             e2l,
@@ -114,8 +127,8 @@ impl<E: Processor> Sim<E> {
                 id: order.order_id,
                 status: order.status,
                 rejected: order.req == Rejected,
-                exec: executed.then_some((order.exec_price_tick, order.exec_qty, order.maker)),
-                leaves: order.leaves_qty,
+                exec: executed.then(|| (order.exec_price_tick, lots(order.exec_qty), order.maker)),
+                leaves: lots(order.leaves_qty),
             });
         }
         resps
@@ -127,8 +140,8 @@ impl<E: Processor> Sim<E> {
                 ev,
                 exch_ts: self.now,
                 local_ts: self.now,
-                px: tick as f64,
-                qty,
+                px: tick as f64 * TICK_SIZE,
+                qty: qty * LOT_SIZE,
                 order_id: 0,
                 ival: 0,
                 fval: 0.0,
@@ -148,6 +161,9 @@ impl<E: Processor> Sim<E> {
 
     fn request(&mut self, req: Status, mut order: Order) -> Vec<Resp> {
         order.req = req;
+        order.tick_size = TICK_SIZE;
+        order.qty *= LOT_SIZE;
+        order.leaves_qty *= LOT_SIZE;
         order.local_timestamp = self.now;
         self.bus.request(order, |_| unreachable!());
         self.exch.process_recv_order(self.now, None).unwrap();
@@ -209,7 +225,7 @@ fn liquidity_is_taken_only_once() {
     assert_eq!(sim.execs(1, Buy, 101, 7.0, IOC), [(100, 5.0), (101, 2.0)]);
     assert_eq!(sim.execs(2, Buy, 101, 7.0, IOC), [(101, 3.0)]);
     assert_eq!(sim.execs(3, Buy, 101, 7.0, IOC), []);
-    assert_eq!(sim.exch.state.values().position, 10.0);
+    assert_eq!(lots(sim.exch.state.values().position), 10.0);
     // Liquidity added to the historical book is available.
     sim.depth(Sell, 100, 6.0);
     assert_eq!(sim.execs(4, Buy, 101, 7.0, IOC), [(100, 1.0)]);
@@ -287,6 +303,52 @@ fn time_in_force() {
     );
     // Nothing is left to trade against, so the post-only order is accepted.
     assert_eq!(sim.send(5, Buy, 100, 1.0, GTX), [ack(5, New, 1.0)]);
+}
+
+#[test]
+fn market_order_takes_what_is_within_the_band() {
+    let mut sim = impact_sim(None);
+    sim.depth(Sell, 100, 1.0);
+    sim.depth(Sell, 103, 1.0);
+    sim.depth(Sell, 104, 1.0);
+    // The time-in-force of a market order doesn't matter.
+    let order = Order::new(1, 0, 1.0, 5.0, Buy, Market, FOK);
+    assert_eq!(
+        sim.request(New, order),
+        [
+            exec(1, PartiallyFilled, 100, 1.0, false, 4.0),
+            exec(1, PartiallyFilled, 103, 1.0, false, 3.0),
+            ack(1, Expired, 3.0)
+        ]
+    );
+}
+
+#[test]
+fn reports_the_next_timestamps() {
+    let mut sim = impact_sim(None);
+    let event = |ev| Event {
+        ev,
+        exch_ts: 7,
+        local_ts: 8,
+        px: 10.0,
+        qty: 1.0,
+        order_id: 0,
+        ival: 0,
+        fval: 0.0,
+    };
+    let seen = |ev| sim.exch.event_seen_timestamp(&event(ev));
+    assert_eq!(seen(EXCH_BID_DEPTH_EVENT), Some(7));
+    assert_eq!(seen(LOCAL_BID_DEPTH_EVENT), None);
+
+    assert_eq!(sim.exch.earliest_recv_order_timestamp(), i64::MAX);
+    assert_eq!(sim.exch.earliest_send_order_timestamp(), i64::MAX);
+    let mut order = Order::new(1, 100, TICK_SIZE, LOT_SIZE, Buy, Limit, GTC);
+    order.req = New;
+    order.local_timestamp = 5;
+    sim.bus.request(order, |_| unreachable!());
+    assert_eq!(sim.exch.earliest_recv_order_timestamp(), 5);
+    sim.exch.process_recv_order(5, None).unwrap();
+    assert_eq!(sim.exch.earliest_send_order_timestamp(), 5);
 }
 
 #[test]
@@ -695,7 +757,7 @@ fn run_against_reference(seed: u64, half_life: Option<i64>, steps: usize) -> (us
             std::mem::take(&mut reference.out),
             "seed={seed} half_life={half_life:?} step={step}"
         );
-        assert_eq!(sim.exch.state.values().position, reference.position);
+        assert_eq!(lots(sim.exch.state.values().position), reference.position);
     }
     (makers, takers)
 }
