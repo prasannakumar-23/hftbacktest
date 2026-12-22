@@ -7,8 +7,32 @@ use crate::{
         BacktestError,
         data::{Data, DataPreprocess, DataSource, POD, Reader},
     },
-    types::Order,
+    types::{Order, Status},
 };
+
+/// What an order request asks for, or what an order response reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderAction {
+    /// A new order.
+    New,
+    /// A modification of an open order.
+    Modify,
+    /// A cancellation of an open order.
+    Cancel,
+    /// An execution. Only responses can have this action.
+    Fill,
+}
+
+impl OrderAction {
+    /// Returns the action for the given request status, [`Order::req`].
+    pub fn from_request(req: Status) -> Self {
+        match req {
+            Status::Canceled => OrderAction::Cancel,
+            Status::Replaced => OrderAction::Modify,
+            _ => OrderAction::New,
+        }
+    }
+}
 
 /// Provides the order entry latency and the order response latency.
 pub trait LatencyModel {
@@ -17,6 +41,66 @@ pub trait LatencyModel {
 
     /// Returns the order response latency for the given timestamp and order.
     fn response(&mut self, timestamp: i64, order: &Order) -> i64;
+
+    /// Returns the order response latency given what the response reports. By default, all
+    /// responses have the same latency.
+    fn response_to(&mut self, timestamp: i64, order: &Order, _action: OrderAction) -> i64 {
+        self.response(timestamp, order)
+    }
+}
+
+/// Uses a separate latency model for each kind of order action.
+///
+/// Requests and responses still travel in order: [`OrderBus`](crate::backtest::order::OrderBus)
+/// never lets a later message overtake an earlier one. A cancel that is faster than the preceding
+/// submission therefore arrives together with it, not before it, as on a single session.
+#[derive(Clone)]
+pub struct PerActionLatency<New, Modify = New, Cancel = New, Fill = New> {
+    new: New,
+    modify: Modify,
+    cancel: Cancel,
+    fill: Fill,
+}
+
+impl<New, Modify, Cancel, Fill> PerActionLatency<New, Modify, Cancel, Fill> {
+    /// Constructs an instance of `PerActionLatency`. Only the response latency of `fill` is used.
+    pub fn new(new: New, modify: Modify, cancel: Cancel, fill: Fill) -> Self {
+        Self {
+            new,
+            modify,
+            cancel,
+            fill,
+        }
+    }
+}
+
+impl<New, Modify, Cancel, Fill> LatencyModel for PerActionLatency<New, Modify, Cancel, Fill>
+where
+    New: LatencyModel,
+    Modify: LatencyModel,
+    Cancel: LatencyModel,
+    Fill: LatencyModel,
+{
+    fn entry(&mut self, timestamp: i64, order: &Order) -> i64 {
+        match OrderAction::from_request(order.req) {
+            OrderAction::Modify => self.modify.entry(timestamp, order),
+            OrderAction::Cancel => self.cancel.entry(timestamp, order),
+            OrderAction::New | OrderAction::Fill => self.new.entry(timestamp, order),
+        }
+    }
+
+    fn response(&mut self, timestamp: i64, order: &Order) -> i64 {
+        self.new.response(timestamp, order)
+    }
+
+    fn response_to(&mut self, timestamp: i64, order: &Order, action: OrderAction) -> i64 {
+        match action {
+            OrderAction::New => self.new.response(timestamp, order),
+            OrderAction::Modify => self.modify.response(timestamp, order),
+            OrderAction::Cancel => self.cancel.response(timestamp, order),
+            OrderAction::Fill => self.fill.response(timestamp, order),
+        }
+    }
 }
 
 /// Provides constant order latency.

@@ -1,9 +1,12 @@
+mod impactexchange;
 mod local;
 mod nopartialfillexchange;
+mod ownbook;
 mod partialfillexchange;
 
 use std::collections::HashMap;
 
+pub use impactexchange::ImpactExchange;
 pub use local::Local;
 pub use nopartialfillexchange::NoPartialFillExchange;
 pub use partialfillexchange::PartialFillExchange;

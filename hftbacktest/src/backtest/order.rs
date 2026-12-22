@@ -1,6 +1,9 @@
 use std::{cell::UnsafeCell, collections::VecDeque, rc::Rc};
 
-use crate::{backtest::models::LatencyModel, types::Order};
+use crate::{
+    backtest::models::{LatencyModel, OrderAction},
+    types::Order,
+};
 
 /// Provides a bus for transporting backtesting orders between the exchange and the local model
 /// based on the given timestamp.
@@ -90,8 +93,16 @@ where
 
     /// Responds to the local with the order processed by the exchange.
     pub fn respond(&mut self, order: Order) {
-        let local_recv_timestamp =
-            order.exch_timestamp + self.order_latency.response(order.exch_timestamp, &order);
+        self.respond_to(order, OrderAction::New);
+    }
+
+    /// Responds to the local with the order processed by the exchange, letting the latency model
+    /// distinguish what caused the response.
+    pub fn respond_to(&mut self, order: Order, action: OrderAction) {
+        let local_recv_timestamp = order.exch_timestamp
+            + self
+                .order_latency
+                .response_to(order.exch_timestamp, &order, action);
         self.to_local.append(order, local_recv_timestamp);
     }
 

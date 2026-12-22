@@ -18,9 +18,16 @@ use crate::{
         assettype::AssetType,
         data::{Data, FeedLatencyAdjustment, NpyDTyped},
         evs::{EventIntentKind, EventSet},
-        models::{LatencyModel, QueueModel},
+        models::{ImpactParams, LatencyModel, QueueModel},
         order::order_bus,
-        proc::{Local, LocalProcessor, NoPartialFillExchange, PartialFillExchange, Processor},
+        proc::{
+            ImpactExchange,
+            Local,
+            LocalProcessor,
+            NoPartialFillExchange,
+            PartialFillExchange,
+            Processor,
+        },
         state::State,
     },
     depth::{L2MarketDepth, L3MarketDepth, MarketDepth},
@@ -128,6 +135,9 @@ pub enum ExchangeKind {
     NoPartialFillExchange,
     /// Uses [PartialFillExchange](`PartialFillExchange`).
     PartialFillExchange,
+    /// Uses [ImpactExchange](`ImpactExchange`), in which the user's executions consume liquidity.
+    /// Level-2 only.
+    ImpactExchange(ImpactParams),
 }
 
 /// A level-2 asset builder.
@@ -326,6 +336,21 @@ where
                     State::new(asset_type, fee_model),
                     queue_model,
                     order_e2l,
+                );
+
+                Ok(Asset {
+                    local: Box::new(local),
+                    exch: Box::new(exch),
+                    reader,
+                })
+            }
+            ExchangeKind::ImpactExchange(params) => {
+                let exch = ImpactExchange::new(
+                    create_depth(),
+                    State::new(asset_type, fee_model),
+                    queue_model,
+                    order_e2l,
+                    params,
                 );
 
                 Ok(Asset {
@@ -542,7 +567,7 @@ where
                     reader,
                 })
             }
-            ExchangeKind::PartialFillExchange => {
+            ExchangeKind::PartialFillExchange | ExchangeKind::ImpactExchange(_) => {
                 unimplemented!();
             }
         }
@@ -1147,13 +1172,15 @@ mod test {
         backtest::{
             Backtest,
             DataSource,
-            ExchangeKind::NoPartialFillExchange,
+            ExchangeKind::{self, ImpactExchange, NoPartialFillExchange, PartialFillExchange},
             L2AssetBuilder,
             assettype::LinearAsset,
             data::Data,
             models::{
                 CommonFees,
                 ConstantLatency,
+                LatencyModel,
+                PerActionLatency,
                 PowerProbQueueFunc3,
                 ProbQueueModel,
                 TradingValueFeeModel,
@@ -1161,7 +1188,16 @@ mod test {
         },
         depth::HashMapMarketDepth,
         prelude::{Bot, Event},
-        types::{EXCH_EVENT, LOCAL_EVENT},
+        types::{
+            BUY_EVENT,
+            DEPTH_EVENT,
+            EXCH_EVENT,
+            LOCAL_EVENT,
+            OrdType::Limit,
+            SELL_EVENT,
+            Status,
+            TimeInForce::{GTX, IOC},
+        },
     };
 
     #[test]
@@ -1236,6 +1272,113 @@ mod test {
         backtester.elapse_bt(1)?;
         assert_eq!(3, backtester.cur_ts);
 
+        Ok(())
+    }
+
+    fn depth_event(side: u64, px: f64, qty: f64, ts: i64) -> Event {
+        Event {
+            ev: side | DEPTH_EVENT | EXCH_EVENT | LOCAL_EVENT,
+            exch_ts: ts,
+            local_ts: ts,
+            px,
+            qty,
+            order_id: 0,
+            ival: 0,
+            fval: 0.0,
+        }
+    }
+
+    fn two_ask_levels<LM>(kind: ExchangeKind, latency_model: LM) -> Backtest<HashMapMarketDepth>
+    where
+        LM: LatencyModel + Clone + 'static,
+    {
+        let data = Data::from_data(&[
+            depth_event(BUY_EVENT, 99.0, 5.0, 1),
+            depth_event(SELL_EVENT, 100.0, 5.0, 1),
+            depth_event(SELL_EVENT, 101.0, 5.0, 1),
+            depth_event(BUY_EVENT, 98.0, 5.0, 1_000_000),
+        ]);
+        let mut backtester = Backtest::builder()
+            .add_asset(
+                L2AssetBuilder::default()
+                    .data(vec![DataSource::Data(data)])
+                    .latency_model(latency_model)
+                    .asset_type(LinearAsset::new(1.0))
+                    .fee_model(TradingValueFeeModel::new(CommonFees::new(0.0, 0.01)))
+                    .queue_model(ProbQueueModel::new(PowerProbQueueFunc3::new(3.0)))
+                    .exchange(kind)
+                    .depth(|| HashMapMarketDepth::new(1.0, 1.0))
+                    .build()
+                    .unwrap(),
+            )
+            .build()
+            .unwrap();
+        backtester.elapse(10).unwrap();
+        backtester
+    }
+
+    /// The local has to account for every execution of an order that sweeps several levels.
+    #[test]
+    fn local_state_includes_partial_fills() -> Result<(), Box<dyn Error>> {
+        for kind in [PartialFillExchange, ImpactExchange(Default::default())] {
+            let mut backtester = two_ask_levels(kind, ConstantLatency::new(50, 50));
+            backtester.submit_buy_order(0, 1, 101.0, 7.0, IOC, Limit, false)?;
+            backtester.elapse(1000)?;
+            let state = backtester.state_values(0);
+            assert_eq!(state.position, 7.0);
+            assert_eq!(state.balance, -(5.0 * 100.0 + 2.0 * 101.0));
+            assert!((state.fee - 7.02).abs() < 1e-9);
+            assert_eq!(state.num_trades, 2);
+            assert_eq!(backtester.orders(0)[&1].status, Status::Filled);
+
+            // The part that is executed before the rest of the order expires counts, too.
+            backtester.submit_sell_order(0, 2, 99.0, 9.0, IOC, Limit, false)?;
+            backtester.elapse(1000)?;
+            assert_eq!(backtester.position(0), 2.0);
+            assert_eq!(backtester.orders(0)[&2].status, Status::Expired);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn latency_per_action() -> Result<(), Box<dyn Error>> {
+        for kind in [
+            NoPartialFillExchange,
+            PartialFillExchange,
+            ImpactExchange(Default::default()),
+        ] {
+            let latency = PerActionLatency::new(
+                ConstantLatency::new(10, 1),
+                ConstantLatency::new(20, 2),
+                ConstantLatency::new(30, 3),
+                ConstantLatency::new(0, 4),
+            );
+            let mut backtester = two_ask_levels(kind, latency);
+            // Returns the entry latency and the response latency.
+            let last_latency = |backtester: &Backtest<_>| {
+                let (req, exch, resp) = backtester.order_latency(0).unwrap();
+                (exch - req, resp - exch)
+            };
+            backtester.submit_buy_order(0, 1, 98.0, 2.0, GTX, Limit, true)?;
+            assert_eq!(last_latency(&backtester), (10, 1));
+            backtester.modify(0, 1, 97.0, 2.0, true)?;
+            assert_eq!(last_latency(&backtester), (20, 2));
+            backtester.cancel(0, 1, true)?;
+            assert_eq!(last_latency(&backtester).1, 3);
+        }
+
+        let mut backtester = two_ask_levels(
+            ImpactExchange(Default::default()),
+            PerActionLatency::new(
+                ConstantLatency::new(10, 1),
+                ConstantLatency::new(20, 2),
+                ConstantLatency::new(30, 3),
+                ConstantLatency::new(0, 4),
+            ),
+        );
+        backtester.submit_buy_order(0, 1, 100.0, 2.0, IOC, Limit, true)?;
+        let (req, exch, resp) = backtester.order_latency(0).unwrap();
+        assert_eq!((exch - req, resp - exch), (10, 4));
         Ok(())
     }
 }

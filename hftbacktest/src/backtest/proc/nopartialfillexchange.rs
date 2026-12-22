@@ -9,7 +9,7 @@ use crate::{
     backtest::{
         BacktestError,
         assettype::AssetType,
-        models::{FeeModel, LatencyModel, QueueModel},
+        models::{FeeModel, LatencyModel, OrderAction, QueueModel},
         order::ExchToLocal,
         proc::Processor,
         state::State,
@@ -190,7 +190,7 @@ where
         self.state.apply_fill(order);
 
         if MAKE_RESPONSE {
-            self.order_e2l.respond(order.clone());
+            self.order_e2l.respond_to(order.clone(), OrderAction::Fill);
         }
         Ok(())
     }
@@ -612,6 +612,7 @@ where
         _wait_resp_order_id: Option<OrderId>,
     ) -> Result<bool, BacktestError> {
         while let Some(mut order) = self.order_e2l.receive(timestamp) {
+            let action = OrderAction::from_request(order.req);
             // Processes a new order.
             if order.req == Status::New {
                 order.req = Status::None;
@@ -630,7 +631,7 @@ where
                 return Err(BacktestError::InvalidOrderRequest);
             }
             // Makes the response.
-            self.order_e2l.respond(order);
+            self.order_e2l.respond_to(order, action);
         }
         Ok(false)
     }

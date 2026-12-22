@@ -33,6 +33,12 @@ where
     /// Adjusts the estimation values when market trades occur at the same price.
     fn trade(&self, order: &mut Order, qty: f64, depth: &MD);
 
+    /// Same as [`trade`](QueueModel::trade), but `own_qty` out of `qty` was taken by the user's own
+    /// orders that have priority over this one, so it never reached the queue ahead of this order.
+    fn trade_behind_own(&self, order: &mut Order, qty: f64, own_qty: f64, depth: &MD) {
+        self.trade(order, qty - own_qty, depth);
+    }
+
     /// Adjusts the estimation values when market depth changes at the same price.
     fn depth(&self, order: &mut Order, prev_qty: f64, new_qty: f64, depth: &MD);
 
@@ -175,6 +181,13 @@ where
     fn trade(&self, order: &mut Order, qty: f64, _depth: &MD) {
         let q = order.q.as_any_mut().downcast_mut::<QueuePos>().unwrap();
         q.front_q_qty -= qty;
+        q.cum_trade_qty += qty;
+    }
+
+    fn trade_behind_own(&self, order: &mut Order, qty: f64, own_qty: f64, _depth: &MD) {
+        let q = order.q.as_any_mut().downcast_mut::<QueuePos>().unwrap();
+        q.front_q_qty -= qty - own_qty;
+        // The historical book shrinks by the whole trade, whoever was filled in the simulation.
         q.cum_trade_qty += qty;
     }
 
@@ -1362,5 +1375,43 @@ mod l3_tests {
                 &qm, 1
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod own_order_tests {
+    use super::{PowerProbQueueFunc3, ProbQueueModel, QueueModel, QueuePos};
+    use crate::{
+        depth::{HashMapMarketDepth, L2MarketDepth},
+        types::{OrdType, Order, Side, TimeInForce},
+    };
+
+    #[test]
+    fn own_quantity_does_not_advance_the_queue() {
+        let mut depth = HashMapMarketDepth::new(1.0, 1.0);
+        depth.update_bid_depth(100.0, 10.0, 0);
+        let model = ProbQueueModel::new(PowerProbQueueFunc3::new(3.0));
+        let mut order = Order::new(
+            1,
+            100,
+            1.0,
+            1.0,
+            Side::Buy,
+            OrdType::Limit,
+            TimeInForce::GTC,
+        );
+        model.new_order(&mut order, &depth);
+        model.trade_behind_own(&mut order, 5.0, 2.0, &depth);
+        // The book reflects the whole trade, which must not be mistaken for a cancellation.
+        model.depth(&mut order, 10.0, 5.0, &depth);
+        let q = order.q.as_any().downcast_ref::<QueuePos>().unwrap();
+        assert_eq!(q.front_q_qty, 5.0);
+        assert_eq!(q.cum_trade_qty, 0.0);
+
+        model.new_order(&mut order, &depth);
+        model.trade_behind_own(&mut order, 5.0, 2.0, &depth);
+        model.depth(&mut order, 10.0, 8.0, &depth);
+        let q = order.q.as_any().downcast_ref::<QueuePos>().unwrap();
+        assert_eq!(q.front_q_qty, 7.0);
     }
 }
